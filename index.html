@@ -1,0 +1,438 @@
+digital-field-smart-infra/
+├── .github/
+│   └── workflows/
+│       └── data_validator_pipeline.yml
+├── contracts/
+│   ├── DataGovernanceAndTreasury.sol
+│   ├── GeminiAuditAttestation.sol
+│   └── IPVault.sol
+├── validator_service/
+│   ├── gemini_validator.py
+│   └── requirements.txt
+└── README.md
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+contract GeminiAuditAttestation {
+    struct AuditCertificate {
+        bytes32 reportHash;
+        string datasetCategory;
+        uint256 qualityScore; // من 0 إلى 10000 (يمثل 0.00% إلى 100.00%)
+        uint256 auditedAt;
+        address validatorNode;
+        bool exists;
+    }
+
+    address public admin;
+    mapping(address => bool) public authorizedValidators;
+    mapping(bytes32 => AuditCertificate) public certificates;
+
+    event ValidatorUpdated(address indexed validator, bool allowed);
+    event ReportAudited(
+        bytes32 indexed reportHash,
+        string datasetCategory,
+        uint256 qualityScore,
+        address indexed validatorNode
+    );
+
+    modifier onlyAdmin() {
+        require(msg.sender == admin, "Not admin");
+        _;
+    }
+
+    modifier onlyValidator() {
+        require(authorizedValidators[msg.sender], "Not authorized validator");
+        _;
+    }
+
+    constructor(address initialValidator) {
+        admin = msg.sender;
+        authorizedValidators[msg.sender] = true;
+        if (initialValidator != address(0)) {
+            authorizedValidators[initialValidator] = true;
+        }
+    }
+
+    function setValidator(address validator, bool allowed) external onlyAdmin {
+        authorizedValidators[validator] = allowed;
+        emit ValidatorUpdated(validator, allowed);
+    }
+
+    function attestReport(
+        bytes32 reportHash,
+        string calldata datasetCategory,
+        uint256 qualityScore
+    ) external onlyValidator {
+        require(reportHash != bytes32(0), "Invalid hash");
+        require(qualityScore <= 10000, "Score out of range");
+        require(!certificates[reportHash].exists, "Already attested");
+
+        certificates[reportHash] = AuditCertificate({
+            reportHash: reportHash,
+            datasetCategory: datasetCategory,
+            qualityScore: qualityScore,
+            auditedAt: block.timestamp,
+            validatorNode: msg.sender,
+            exists: true
+        });
+
+        emit ReportAudited(reportHash, datasetCategory, qualityScore, msg.sender);
+    }
+
+    function verifyReport(bytes32 reportHash)
+        external
+        view
+        returns (bool isValid, uint256 qualityScore, uint256 auditedAt)
+    {
+        AuditCertificate memory cert = certificates[reportHash];
+        return (cert.exists, cert.qualityScore, cert.auditedAt);
+    }
+}// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IHarvestBurnable {
+    function burn(uint256 amount) external;
+    function transferFrom(address sender, address recipient, uint256 amount) external returns (bool);
+}
+
+contract DataGovernanceAndTreasury {
+    enum AccessTier {
+        ANALYTICS,
+        EXCLUSIVE_FORESIGHT
+    }
+
+    struct DataContractOffer {
+        bytes32 poolId;
+        AccessTier tier;
+        uint256 priceInHarvest;
+        bytes32 requiredAuditHash;
+        bool active;
+    }
+
+    address public admin;
+    IHarvestBurnable public harvestToken;
+    address public treasuryWallet;
+    address public constant DEAD_ADDRESS = 0x000000000000000000000000000000000000dEaD;
+
+    // نسبة الحرق بالـ basis points (مثال: 2000 = 20%، والباقي 80% للخزينة)
+    uint256 public burnShareBps;
+    uint256 public constant BPS_DENOMINATOR = 10000;
+
+    uint256 public totalBurnedHarvest;
+    uint256 public totalTreasuryHarvest;
+
+    mapping(uint256 => DataContractOffer) public offers;
+    uint256 public nextOfferId;
+    mapping(uint256 => mapping(address => bool)) public hasAccess;
+
+    event OfferCreated(
+        uint256 indexed offerId,
+        bytes32 indexed poolId,
+        AccessTier tier,
+        uint256 priceInHarvest,
+        bytes32 requiredAuditHash
+    );
+    event DataAccessPurchased(
+        uint256 indexed offerId,
+        address indexed buyer,
+        uint256 burnedAmount,
+        uint256 treasuryAmount
+    );
+    event BurnShareUpdated(uint256 newBurnShareBps);
+
+    modifier onlyAdmin() {
+        require(msg.sender == admin, "Not admin");
+        _;
+    }
+
+    constructor(
+        address harvestTokenAddress,
+        address treasuryAddress,
+        uint256 initialBurnShareBps
+    ) {
+        require(harvestTokenAddress != address(0), "Invalid token");
+        require(treasuryAddress != address(0), "Invalid treasury");
+        require(initialBurnShareBps <= BPS_DENOMINATOR, "Invalid burn share");
+
+        admin = msg.sender;
+        harvestToken = IHarvestBurnable(harvestTokenAddress);
+        treasuryWallet = treasuryAddress;
+        burnShareBps = initialBurnShareBps;
+    }
+
+    function setBurnShareBps(uint256 newBurnShareBps) external onlyAdmin {
+        require(newBurnShareBps <= BPS_DENOMINATOR, "Invalid burn share");
+        burnShareBps = newBurnShareBps;
+        emit BurnShareUpdated(newBurnShareBps);
+    }
+
+    function createOffer(
+        bytes32 poolId,
+        AccessTier tier,
+        uint256 priceInHarvest,
+        bytes32 requiredAuditHash
+    ) external onlyAdmin returns (uint256 offerId) {
+        require(priceInHarvest > 0, "Price must be positive");
+        require(requiredAuditHash != bytes32(0), "Audit hash required");
+
+        offerId = ++nextOfferId;
+        offers[offerId] = DataContractOffer({
+            poolId: poolId,
+            tier: tier,
+            priceInHarvest: priceInHarvest,
+            requiredAuditHash: requiredAuditHash,
+            active: true
+        });
+
+        emit OfferCreated(offerId, poolId, tier, priceInHarvest, requiredAuditHash);
+    }
+
+    function purchaseAccess(uint256 offerId) external {
+        DataContractOffer memory offer = offers[offerId];
+        require(offer.active, "Offer inactive");
+        require(!hasAccess[offerId][msg.sender], "Already granted");
+
+        uint256 burnAmount = (offer.priceInHarvest * burnShareBps) / BPS_DENOMINATOR;
+        uint256 treasuryAmount = offer.priceInHarvest - burnAmount;
+
+        if (burnAmount > 0) {
+            require(
+                harvestToken.transferFrom(msg.sender, address(this), burnAmount),
+                "Burn transfer failed"
+            );
+            // محاولة الحرق المباشر وإن لم يدعم الرمز burn() يتم التحويل إلى عنوان الحرق
+            try harvestToken.burn(burnAmount) {
+            } catch {
+                require(
+                    harvestToken.transferFrom(msg.sender, DEAD_ADDRESS, burnAmount),
+                    "Dead burn failed"
+                );
+            }
+            totalBurnedHarvest += burnAmount;
+        }
+
+        if (treasuryAmount > 0) {
+            require(
+                harvestToken.transferFrom(msg.sender, treasuryWallet, treasuryAmount),
+                "Treasury transfer failed"
+            );
+            totalTreasuryHarvest += treasuryAmount;
+        }
+
+        hasAccess[offerId][msg.sender] = true;
+        emit DataAccessPurchased(offerId, msg.sender, burnAmount, treasuryAmount);
+    }
+}// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+contract IPVault {
+    struct IPAsset {
+        bytes32 contentHash;
+        string assetTitle;
+        string assetType; // مثال: "core_engine", "seed_blueprint", "art_asset"
+        address creator;
+        uint256 registeredAt;
+        bool exists;
+    }
+
+    mapping(bytes32 => IPAsset) public assets;
+
+    event IPRegistered(
+        bytes32 indexed contentHash,
+        string assetTitle,
+        string assetType,
+        address indexed creator,
+        uint256 registeredAt
+    );
+
+    function registerAsset(
+        bytes32 contentHash,
+        string calldata assetTitle,
+        string calldata assetType
+    ) external {
+        require(contentHash != bytes32(0), "Invalid hash");
+        require(!assets[contentHash].exists, "Asset already registered");
+
+        assets[contentHash] = IPAsset({
+            contentHash: contentHash,
+            assetTitle: assetTitle,
+            assetType: assetType,
+            creator: msg.sender,
+            registeredAt: block.timestamp,
+            exists: true
+        });
+
+        emit IPRegistered(contentHash, assetTitle, assetType, msg.sender, block.timestamp);
+    }
+
+    function verifyAsset(bytes32 contentHash)
+        external
+        view
+        returns (bool exists, address creator, uint256 registeredAt)
+    {
+        IPAsset memory asset = assets[contentHash];
+        return (asset.exists, asset.creator, asset.registeredAt);
+    }
+}pydantic==2.9.2
+          from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class ValidatedReport:
+    pool_id: str
+    tier: str
+    quality_score_bps: int
+    records_in: int
+    records_kept: int
+    avg_yield_per_resource: float
+    report_sha256: str
+    generated_at: str
+    summary_payload: dict[str, Any]
+
+
+def validate_and_build_report(
+    raw_records: list[dict[str, Any]],
+    pool_id: str = "pool_inputs_yield_risk",
+    tier: str = "ANALYTICS",
+) -> ValidatedReport:
+    """
+    ينظف البيانات المجهولة من القيم السالبة أو الشاذة ويحسب مؤشرات الكفاءة والمخاطر
+    دون الاعتماد على أي بيانات هوية.
+    """
+    cleaned: list[dict[str, float | str]] = []
+    for rec in raw_records:
+        input_type = str(rec.get("input_element", "unknown"))
+        resources = float(rec.get("resources_consumed", 0.0))
+        yield_score = float(rec.get("yield_score", 0.0))
+
+        # استبعاد القيم غير المنطقية أو الضوضاء السالبة
+        if resources <= 0.0 or yield_score < 0.0:
+            continue
+        if yield_score > resources * 25.0:
+            continue
+
+        cleaned.append(
+            {
+                "input_element": input_type,
+                "resources_consumed": round(resources, 4),
+                "yield_score": round(yield_score, 4),
+            }
+        )
+
+    records_in = len(raw_records)
+    records_kept = len(cleaned)
+    retention_ratio = (records_kept / records_in) if records_in > 0 else 0.0
+    quality_score_bps = min(10000, max(0, int(round(retention_ratio * 10000))))
+
+    if cleaned:
+        total_resources = sum(float(x["resources_consumed"]) for x in cleaned)
+        total_yield = sum(float(x["yield_score"]) for x in cleaned)
+        avg_yield_per_resource = round(total_yield / total_resources, 4) if total_resources else 0.0
+    else:
+        avg_yield_per_resource = 0.0
+
+    generated_at = datetime.now(timezone.utc).isoformat()
+    summary_payload = {
+        "validator": "Gemini AI Validator",
+        "anonymized": True,
+        "pool_id": pool_id,
+        "contract_tier": tier,
+        "generated_at": generated_at,
+        "metrics": {
+            "raw_events": records_in,
+            "validated_events": records_kept,
+            "quality_score_bps": quality_score_bps,
+            "avg_yield_per_resource": avg_yield_per_resource,
+        },
+        "validated_records": cleaned,
+    }
+
+    canonical_json = json.dumps(summary_payload, ensure_ascii=False, sort_keys=True)
+    report_sha256 = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+    return ValidatedReport(
+        pool_id=pool_id,
+        tier=tier,
+        quality_score_bps=quality_score_bps,
+        records_in=records_in,
+        records_kept=records_kept,
+        avg_yield_per_resource=avg_yield_per_resource,
+        report_sha256=report_sha256,
+        generated_at=generated_at,
+        summary_payload=summary_payload,
+    )
+
+
+def run_demo_pipeline(output_dir: Path) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sample_events = [
+        {"input_element": "solar_cloud_dew", "resources_consumed": 50.0, "yield_score": 140.0},
+        {"input_element": "lunar_cloud_dew", "resources_consumed": 50.0, "yield_score": 125.0},
+        {"input_element": "neutral_cloud_dew", "resources_consumed": 25.0, "yield_score": 60.0},
+        {"input_element": "solar_cloud_dew", "resources_consumed": -10.0, "yield_score": 5.0},  # ضوضاء تُستبعد
+    ]
+
+    report = validate_and_build_report(
+        sample_events,
+        pool_id="cosmic_inputs_yield_pool",
+        tier="EXCLUSIVE_FORESIGHT",
+    )
+
+    out_file = output_dir / "validated_report.json"
+    out_file.write_text(
+        json.dumps(
+            {
+                **report.summary_payload,
+                "report_sha256": report.report_sha256,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return out_file
+
+
+if __name__ == "__main__":
+    artifact_path = run_demo_pipeline(Path("artifacts_output"))
+    print(f"Generated report at: {artifact_path}")
+          name: Gemini AI Validator Pipeline
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  validate-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r validator_service/requirements.txt
+
+      - name: Run Gemini AI Validator
+        run: |
+          python validator_service/gemini_validator.py
+
+      - name: Upload validated telemetry report
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-validated-report
+          path: artifacts_output/validated_report.json من
